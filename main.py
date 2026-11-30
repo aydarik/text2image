@@ -5,7 +5,6 @@ from pydantic import BaseModel, Field
 from playwright.async_api import async_playwright
 import uvicorn
 import time
-import random
 import logging
 import hashlib
 import json
@@ -76,9 +75,6 @@ SAVE_IMAGES = os.getenv("SAVE_IMAGES", "false").lower() == "true"
 # Token bucket per IP: one token is refilled every RATE_LIMIT_SECONDS, up to RATE_LIMIT_BURST tokens.
 RATE_LIMIT_SECONDS = float(os.getenv("RATE_LIMIT_SECONDS", "0"))
 RATE_LIMIT_BURST = max(1, int(os.getenv("RATE_LIMIT_BURST", "1")))
-# Jitter spreads out bursts of renders that arrive at the start of each minute (e.g. cron-driven clients).
-JITTER_WINDOW_SECONDS = float(os.getenv("JITTER_WINDOW_SECONDS", "5"))
-JITTER_MAX_SECONDS = float(os.getenv("JITTER_MAX_SECONDS", "5"))
 BUCKET_PRUNE_THRESHOLD = 1000
 IP_BLACKLIST = set(filter(None, [ip.strip() for ip in os.getenv("IP_BLACKLIST", "").split(",")]))
 
@@ -157,13 +153,6 @@ def consume_rate_token(ip: str) -> float:
     rate_buckets[ip] = (tokens - 1.0, now)
     return 0.0
 
-async def apply_jitter(ip: str) -> None:
-    """Randomly delay renders arriving near the start of a minute to avoid thundering-herd spikes."""
-    if JITTER_MAX_SECONDS > 0 and time.time() % 60 < JITTER_WINDOW_SECONDS:
-        jitter = random.uniform(0, JITTER_MAX_SECONDS)
-        logger.info(f"Applying {jitter:.2f}s jitter for request from {ip}")
-        await asyncio.sleep(jitter)
-
 def _read_bytes(path: str) -> bytes:
     with open(path, "rb") as f:
         return f.read()
@@ -239,8 +228,6 @@ async def render_html(request: RenderRequest, req: Request):
                    f"(burst {RATE_LIMIT_BURST}). Retry in {wait}s.",
             headers={"Retry-After": str(wait)}
         )
-
-    await apply_jitter(request_ip)
 
     queued_at = time.time()
     await render_semaphore.acquire()

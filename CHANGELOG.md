@@ -4,6 +4,10 @@
 
 ### Changed
  - Limit concurrent renders to avoid CPU contention during request bursts.
+ - Average queue time (`queue_avg`) in `/status`.
+
+### Removed
+ - Request jitter (`JITTER_WINDOW_SECONDS`, `JITTER_MAX_SECONDS`), superseded by the concurrency limit.
 
 ## [1.3.13] - 2026-10-01
 
