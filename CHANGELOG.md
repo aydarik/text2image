@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.3.15] - 2026-11-30
+
+### Changed
+ - `/status` stats now cover a sliding window. Window size is set by `STATS_WINDOW_SECONDS`.
+
 ## [1.3.14] - 2026-11-30
 
 ### Changed

@@ -11,6 +11,7 @@ import json
 import os
 import re
 import math
+from collections import deque
 
 from contextlib import asynccontextmanager
 import asyncio
@@ -21,10 +22,9 @@ logging.basicConfig(level=logging.INFO, format='%(levelname)-7s %(asctime)s %(me
 logger = logging.getLogger(__name__)
 
 START_TIME = time.time()
-render_count = {}  # Maps IP address to count
 rate_buckets = {}  # Maps IP address to [tokens, last_refill_monotonic]
-total_execution_time = 0.0
-total_queue_time = 0.0
+# Sliding window of recent renders: (finished_at_epoch, execution_ms, queue_ms)
+recent_renders = deque()
 
 # Global playwright and browser objects
 playwright_instance = None
@@ -76,6 +76,8 @@ SAVE_IMAGES = os.getenv("SAVE_IMAGES", "false").lower() == "true"
 RATE_LIMIT_SECONDS = float(os.getenv("RATE_LIMIT_SECONDS", "0"))
 RATE_LIMIT_BURST = max(1, int(os.getenv("RATE_LIMIT_BURST", "1")))
 BUCKET_PRUNE_THRESHOLD = 1000
+# Sliding window (seconds) for the "window" stats in /status, e.g. 900 = 15 minutes, 3600 = 1 hour.
+STATS_WINDOW_SECONDS = max(1, int(os.getenv("STATS_WINDOW_SECONDS", "3600")))
 IP_BLACKLIST = set(filter(None, [ip.strip() for ip in os.getenv("IP_BLACKLIST", "").split(",")]))
 
 # Extra Chromium flags. /dev/shm is only 64MB in Docker by default, which makes Chromium crash on heavy pages.
@@ -98,7 +100,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title="HTML to JPG API",
     description="An API to render HTML content as a JPG image using Playwright.",
-    version="1.3.14",
+    version="1.3.15",
     lifespan=lifespan
 )
 
@@ -196,7 +198,6 @@ class RenderRequest(BaseModel):
     }
 )
 async def render_html(request: RenderRequest, req: Request):
-    global render_count, total_execution_time, total_queue_time
     
     request_ip = req.state.ip
 
@@ -265,11 +266,12 @@ async def render_html(request: RenderRequest, req: Request):
 
                     # Update metrics atomically
                     async with metrics_lock:
-                        render_count_val = render_count.get(request_ip, 0) + 1
-                        render_count[request_ip] = render_count_val
-                        total_execution_time += execution_time
-                        total_queue_time += queue_ms
-                        logger.info(f"Image {render_count_val} generated in {execution_time:.2f}ms (queued {queue_ms:.0f}ms, cache: {cache_enabled}) for {request_ip}: {req_hash}")
+                        now = time.time()
+                        recent_renders.append((now, execution_time, queue_ms))
+                        cutoff = now - STATS_WINDOW_SECONDS
+                        while recent_renders and recent_renders[0][0] < cutoff:
+                            recent_renders.popleft()
+                        logger.info(f"Generated in {execution_time:.2f}ms (queued {queue_ms:.0f}ms, cache: {cache_enabled}) for {request_ip}: {req_hash}")
 
                     return Response(content=screenshot_bytes, media_type="image/jpeg", status_code=201)
                 finally:
@@ -310,18 +312,23 @@ async def render_html(request: RenderRequest, req: Request):
 @app.get(
     "/status",
     summary="Get service status",
-    description="Returns version, service start time, render count, and average render time (ms), and average queue time (ms)."
+    description="Returns version, service start time, and render count, average render time (ms) and average queue time (ms) over the last STATS_WINDOW_SECONDS (default 1 hour)."
 )
 async def get_status():
-    total_renders = sum(render_count.values())
-    status = {
+    cutoff = time.time() - STATS_WINDOW_SECONDS
+    async with metrics_lock:
+        while recent_renders and recent_renders[0][0] < cutoff:
+            recent_renders.popleft()
+        window = list(recent_renders)
+    n = len(window)
+    return {
         "version": app.version,
         "start_time": int(START_TIME),
-        "render_count": total_renders,
-        "render_avg": int(total_execution_time / total_renders) if total_renders > 0 else 0,
-        "queue_avg": int(total_queue_time / total_renders) if total_renders > 0 else 0
+        "window_seconds": STATS_WINDOW_SECONDS,
+        "render_count": n,
+        "render_avg": int(sum(r[1] for r in window) / n) if n else 0,
+        "queue_avg": int(sum(r[2] for r in window) / n) if n else 0
     }
-    return status
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000, access_log=False)
