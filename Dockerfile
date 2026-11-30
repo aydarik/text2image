@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM mcr.microsoft.com/playwright/python:v1.63.0-resolute
+FROM mcr.microsoft.com/playwright/python:latest
 
 WORKDIR /app
 

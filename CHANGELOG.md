@@ -6,6 +6,9 @@
  - Limit concurrent renders to avoid CPU contention during request bursts.
  - Average queue time (`queue_avg`) in `/status`.
 
+### Dependencies
+ - Dependencies and the Playwright base image are no longer pinned (`latest`).
+
 ### Removed
  - Request jitter (`JITTER_WINDOW_SECONDS`, `JITTER_MAX_SECONDS`), superseded by the concurrency limit.
 

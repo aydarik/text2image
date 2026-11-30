@@ -1,6 +1,6 @@
 fastapi
 uvicorn
-playwright==1.63.0
+playwright
 pydantic
 python-multipart
 jinja2
