@@ -25,6 +25,7 @@ START_TIME = time.time()
 render_count = {}  # Maps IP address to count
 rate_buckets = {}  # Maps IP address to [tokens, last_refill_monotonic]
 total_execution_time = 0.0
+total_queue_time = 0.0
 
 # Global playwright and browser objects
 playwright_instance = None
@@ -85,6 +86,10 @@ IP_BLACKLIST = set(filter(None, [ip.strip() for ip in os.getenv("IP_BLACKLIST", 
 # Playwright already disables the sandbox and GPU in headless mode, so those flags are not repeated here.
 CHROMIUM_ARGS = ["--disable-dev-shm-usage"] + os.getenv("CHROMIUM_EXTRA_ARGS", "").split()
 
+# Cap simultaneous renders: many parallel Chromium contexts fight for CPU and make every render slower.
+MAX_CONCURRENT_RENDERS = max(1, int(os.getenv("MAX_CONCURRENT_RENDERS", str(min(4, os.cpu_count() or 2)))))
+render_semaphore = asyncio.Semaphore(MAX_CONCURRENT_RENDERS)
+
 # Locks for shared mutable state
 metrics_lock = asyncio.Lock()
 
@@ -97,7 +102,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title="HTML to JPG API",
     description="An API to render HTML content as a JPG image using Playwright.",
-    version="1.3.13",
+    version="1.3.14",
     lifespan=lifespan
 )
 
@@ -162,6 +167,7 @@ async def apply_jitter(ip: str) -> None:
 def _read_bytes(path: str) -> bytes:
     with open(path, "rb") as f:
         return f.read()
+    return None
 
 def _write_bytes(directory: str, path: str, data: bytes) -> None:
     os.makedirs(directory, exist_ok=True)
@@ -201,7 +207,7 @@ class RenderRequest(BaseModel):
     }
 )
 async def render_html(request: RenderRequest, req: Request):
-    global render_count, total_execution_time
+    global render_count, total_execution_time, total_queue_time
     
     request_ip = req.state.ip
 
@@ -236,7 +242,10 @@ async def render_html(request: RenderRequest, req: Request):
 
     await apply_jitter(request_ip)
 
+    queued_at = time.time()
+    await render_semaphore.acquire()
     start_render = time.time()
+    queue_ms = (start_render - queued_at) * 1000
 
     try:
         # Retry loop for browser errors
@@ -252,7 +261,7 @@ async def render_html(request: RenderRequest, req: Request):
                     page = await context.new_page()
                     await page.set_content(request.html)
 
-                    if ("window.renderReady" in request.html):
+                    if "window.renderReady" in request.html:
                         # Wait until widget JS finished rendering
                         await page.wait_for_function(
                             "window.renderReady === true",
@@ -272,7 +281,8 @@ async def render_html(request: RenderRequest, req: Request):
                         render_count_val = render_count.get(request_ip, 0) + 1
                         render_count[request_ip] = render_count_val
                         total_execution_time += execution_time
-                        logger.info(f"Image {render_count_val} generated in {execution_time:.2f}ms (cache: {cache_enabled}) for {request_ip}: {req_hash}")
+                        total_queue_time += queue_ms
+                        logger.info(f"Image {render_count_val} generated in {execution_time:.2f}ms (queued {queue_ms:.0f}ms, cache: {cache_enabled}) for {request_ip}: {req_hash}")
 
                     return Response(content=screenshot_bytes, media_type="image/jpeg", status_code=201)
                 finally:
@@ -307,11 +317,13 @@ async def render_html(request: RenderRequest, req: Request):
             except Exception as save_error:
                 logger.error(f"Failed to save failed HTML: {save_error}")
         raise HTTPException(status_code=500, detail=error_msg)
+    finally:
+        render_semaphore.release()
 
 @app.get(
     "/status",
     summary="Get service status",
-    description="Returns version, service start time, render count, and average render time (ms)."
+    description="Returns version, service start time, render count, and average render time (ms), and average queue time (ms)."
 )
 async def get_status():
     total_renders = sum(render_count.values())
@@ -319,7 +331,8 @@ async def get_status():
         "version": app.version,
         "start_time": int(START_TIME),
         "render_count": total_renders,
-        "render_avg": int(total_execution_time / total_renders) if total_renders > 0 else 0
+        "render_avg": int(total_execution_time / total_renders) if total_renders > 0 else 0,
+        "queue_avg": int(total_queue_time / total_renders) if total_renders > 0 else 0
     }
     return status
 

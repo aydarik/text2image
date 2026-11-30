@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.3.14] - 2026-11-30
+
+### Changed
+ - Limit concurrent renders to avoid CPU contention during request bursts.
+
 ## [1.3.13] - 2026-10-01
 
 ### Fixes
